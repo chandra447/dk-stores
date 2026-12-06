@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { internalMutation, query } from "./_generated/server";
 import type { MutationCtx } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
 import { getAuthUserId } from "@convex-dev/auth/server";
 
@@ -26,6 +27,9 @@ import { getAuthUserId } from "@convex-dev/auth/server";
  */
 const SIX_MONTHS_MS = 183 * 24 * 60 * 60 * 1000;
 const SWEEP_BATCH = 50;
+// Bounds both per-rollcall index queries and document deletions, with headroom
+// under Convex's 4,096 index-range limit for the backlog and remaining checks.
+const MAX_BATCH_DOCUMENTS = 1000;
 const MAX_SWEEP_CHAIN = 20;
 const SAFETY_MAX_LOGS = 5000;
 
@@ -82,11 +86,48 @@ export const countOldData = query({
   },
 });
 
-// Deletes one bounded batch of pre-cutoff shop data, oldest first, in
-// dependency order (breaks -> rollcalls -> register logs). Shared by the
-// manual entry point and the scheduled sweep. The parent cap is deliberately
-// small: children fan out per parent inside a single transaction, so the
-// budget that matters is total reads+writes, not parent count.
+type RegisterLogDeletion = {
+  rollcallIds: Id<"employeeRollcall">[];
+  breakIds: Id<"attendanceLogs">[];
+};
+
+// Read only as much of the tree as can fit in this transaction. Reserve one
+// slot for the register log and one per rollcall before reading breaks.
+async function planRegisterLogDeletion(
+  ctx: MutationCtx,
+  registerLogId: Id<"registerLogs">,
+  documentBudget: number,
+): Promise<RegisterLogDeletion | null> {
+  const rollcalls = await ctx.db
+    .query("employeeRollcall")
+    .withIndex("byRegisterLog", (q) => q.eq("registerLogId", registerLogId))
+    .take(documentBudget);
+  if (rollcalls.length >= documentBudget) return null;
+
+  const breakIds: Id<"attendanceLogs">[] = [];
+  const breakBudget = documentBudget - 1 - rollcalls.length;
+  for (const rollcall of rollcalls) {
+    const remaining = breakBudget - breakIds.length;
+    const breaks = await ctx.db
+      .query("attendanceLogs")
+      .withIndex("byRollcall", (q) => q.eq("employeeRollcallId", rollcall._id))
+      .take(remaining + 1);
+    if (breaks.length > remaining) return null;
+    for (const entry of breaks) breakIds.push(entry._id);
+  }
+
+  return { rollcallIds: rollcalls.map((rollcall) => rollcall._id), breakIds };
+}
+
+const deletionResult = {
+  deletedRegisterLogs: v.number(),
+  deletedRollcalls: v.number(),
+  deletedBreaks: v.number(),
+  hasMore: v.boolean(),
+};
+
+// Delete complete register log trees oldest first, within both the parent
+// limit and the total document budget.
 async function deleteOldBatch(ctx: MutationCtx, cutoff: number, limit?: number) {
   const capped = Math.min(limit ?? 50, 100);
   let deletedRegisterLogs = 0;
@@ -101,26 +142,26 @@ async function deleteOldBatch(ctx: MutationCtx, cutoff: number, limit?: number) 
     .take(capped);
 
   for (const log of oldLogs) {
-    const rollcalls = await ctx.db
-      .query("employeeRollcall")
-      .withIndex("byRegisterLog", (q) => q.eq("registerLogId", log._id))
-      .collect();
-    for (const rollcall of rollcalls) {
-      const breaks = await ctx.db
-        .query("attendanceLogs")
-        .withIndex("byRollcall", (q) =>
-          q.eq("employeeRollcallId", rollcall._id)
-        )
-        .collect();
-      for (const b of breaks) {
-        await ctx.db.delete(b._id);
-        deletedBreaks++;
+    const remaining =
+      MAX_BATCH_DOCUMENTS - deletedRegisterLogs - deletedRollcalls - deletedBreaks;
+    if (remaining === 0) break;
+
+    const plan = await planRegisterLogDeletion(ctx, log._id, remaining);
+    if (!plan) {
+      if (deletedRegisterLogs === 0) {
+        throw new Error(
+          `Retention aborted: register log ${log._id} exceeds the ${MAX_BATCH_DOCUMENTS}-document batch budget`
+        );
       }
-      await ctx.db.delete(rollcall._id);
-      deletedRollcalls++;
+      break;
     }
+
+    for (const id of plan.breakIds) await ctx.db.delete(id);
+    for (const id of plan.rollcallIds) await ctx.db.delete(id);
     await ctx.db.delete(log._id);
     deletedRegisterLogs++;
+    deletedRollcalls += plan.rollcallIds.length;
+    deletedBreaks += plan.breakIds.length;
   }
 
   const remaining = await ctx.db
@@ -156,6 +197,7 @@ export const deleteOldData = internalMutation({
     cutoff: v.number(),
     limit: v.optional(v.number()),
   },
+  returns: v.object(deletionResult),
   handler: async (ctx, args) => {
     if (args.cutoff >= Date.now()) {
       throw new Error("Refusing to delete with a cutoff in the future");
@@ -170,13 +212,17 @@ export const deleteOldData = internalMutation({
 // boundary, the batch/chain caps, and the shared backlog guardrail.
 //
 // One batch = one transaction; follow-ups chain via the scheduler until done
-// or the budget runs out (50 logs x 20 = 1000 logs max per monthly run,
-// far above steady-state aging, bounded against a wrong-cutoff wipe).
+// or the budget runs out (up to 50 logs per batch and 20 batches per run).
 export const retentionSweep = internalMutation({
   args: {
     cutoff: v.optional(v.number()),
     batchesRemaining: v.optional(v.number()),
   },
+  returns: v.object({
+    cutoff: v.number(),
+    ...deletionResult,
+    scheduledFollowUp: v.boolean(),
+  }),
   handler: async (ctx, args) => {
     const cutoff = args.cutoff ?? Date.now() - SIX_MONTHS_MS;
     const budget = args.batchesRemaining ?? MAX_SWEEP_CHAIN;
@@ -190,6 +236,8 @@ export const retentionSweep = internalMutation({
       // @ts-ignore Convex function-reference inference exceeds repo tsc depth limits (see crons.ts); runtime binding is validated by Convex.
       await ctx.scheduler.runAfter(60 * 1000, internal.cleanup.retentionSweep, { cutoff, batchesRemaining: budget - 1 });
       scheduledFollowUp = true;
+    } else if (result.hasMore) {
+      console.warn("Retention sweep reached its batch limit with expired register logs remaining", { cutoff });
     }
 
     return { cutoff, ...result, scheduledFollowUp };
